@@ -1,0 +1,668 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, user-scalable=no">
+<title>Assistente</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    background: #000;
+    width: 100vw;
+    height: 100vh;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  canvas#face {
+    position: fixed;
+    top: 0; left: 0;
+    width: 100vw;
+    height: 100vh;
+    z-index: 10;
+  }
+  video {
+    position: fixed;
+    opacity: 0;
+    pointer-events: none;
+    width: 1px; height: 1px;
+    top: -9999px;
+  }
+  #status {
+    position: fixed;
+    bottom: 20px;
+    left: 50%;
+    transform: translateX(-50%);
+    color: #333;
+    font-size: 11px;
+    font-family: monospace;
+    z-index: 20;
+    letter-spacing: 2px;
+  }
+  #permit {
+    position: fixed;
+    inset: 0;
+    background: #000;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    gap: 20px;
+  }
+  #permit p {
+    color: #fff;
+    font-family: monospace;
+    font-size: 14px;
+    text-align: center;
+    max-width: 280px;
+    line-height: 1.8;
+    opacity: 0.6;
+  }
+  #permit button {
+    background: none;
+    border: 1px solid #fff;
+    color: #fff;
+    font-family: monospace;
+    font-size: 13px;
+    padding: 12px 32px;
+    cursor: pointer;
+    letter-spacing: 3px;
+    transition: all 0.2s;
+  }
+  #permit button:hover { background: #fff; color: #000; }
+</style>
+</head>
+<body>
+
+<div id="permit">
+  <p>ele precisa ver você<br>para poder reagir</p>
+  <button onclick="startCamera()">permitir câmera</button>
+</div>
+
+<video id="vid" autoplay playsinline muted></video>
+<canvas id="face"></canvas>
+<div id="status">aguardando...</div>
+
+<!-- MediaPipe via CDN -->
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/face_detection.js" crossorigin="anonymous"></script>
+
+<script>
+const canvas = document.getElementById('face');
+const ctx = canvas.getContext('2d');
+const vid = document.getElementById('vid');
+const statusEl = document.getElementById('status');
+
+// ─── resize ───────────────────────────────────────────────────────────────
+function resize() {
+  canvas.width = window.innerWidth;
+  canvas.height = window.innerHeight;
+}
+resize();
+window.addEventListener('resize', resize);
+
+// ─── STATE MACHINE ────────────────────────────────────────────────────────
+const STATES = {
+  IDLE:    'idle',
+  WAVE:    'wave',
+  SCARE:   'scare',
+  ANGRY:   'angry',
+  DIZZY:   'dizzy',
+  HAPPY:   'happy',
+};
+
+let state = STATES.IDLE;
+let stateTimer = 0;
+const STATE_DURATION = 3000; // ms antes de voltar ao idle
+let lastStateTime = 0;
+
+function setState(s) {
+  if (s === state) return;
+  // evita spam de mudança de estado
+  if (Date.now() - lastStateTime < 600 && s !== STATES.IDLE) return;
+  state = s;
+  stateTimer = Date.now();
+  lastStateTime = Date.now();
+  statusEl.textContent = s;
+}
+
+// ─── FACE DRAWING ─────────────────────────────────────────────────────────
+// Todas as expressões são desenhadas com linhas brancas simples.
+// Coordenadas relativas ao centro do canvas.
+
+let t = 0; // tempo animação
+let blinkT = 0;
+let blinkOpen = true;
+let nextBlink = 2000;
+
+// Partículas de coração para happy
+let particles = [];
+
+function spawnHearts() {
+  for (let i = 0; i < 8; i++) {
+    particles.push({
+      x: (Math.random() - 0.5) * 160,
+      y: (Math.random() - 0.5) * 160,
+      vx: (Math.random() - 0.5) * 2,
+      vy: -1 - Math.random() * 2,
+      size: 6 + Math.random() * 10,
+      alpha: 1,
+      life: 1,
+    });
+  }
+}
+
+function drawHeart(x, y, size, alpha) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.strokeStyle = '#fff';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  const s = size * 0.05;
+  ctx.moveTo(x, y + s * 4);
+  ctx.bezierCurveTo(x, y + s * 2, x - s * 5, y - s * 3, x - s * 5, y);
+  ctx.bezierCurveTo(x - s * 5, y + s * 3.5, x, y + s * 5, x, y + s * 8);
+  ctx.bezierCurveTo(x, y + s * 5, x + s * 5, y + s * 3.5, x + s * 5, y);
+  ctx.bezierCurveTo(x + s * 5, y - s * 3, x, y + s * 2, x, y + s * 4);
+  ctx.stroke();
+  ctx.restore();
+}
+
+function lerp(a, b, t) { return a + (b - a) * t; }
+function easeOut(t) { return 1 - Math.pow(1 - t, 3); }
+
+// Estado de susto: rastreia quando o rosto apareceu
+let scareTriggered = false;
+let faceWasAbsent = false;   // começa false para não disparar no 1o frame
+let faceAbsentTimer = 0;
+let cameraJustStarted = true; // ignora primeiros 2s após câmera ligar
+
+// Variáveis de animação de onda
+let waveAngle = 0;
+
+// Olhos girando (tonto)
+let dizzyAngle = 0;
+
+// Shake do personagem
+let shakeX = 0, shakeY = 0;
+
+// Escala pulsar (happy)
+let pulseScale = 1;
+
+function drawCharacter() {
+  const cx = canvas.width / 2 + shakeX;
+  const cy = canvas.height / 2 + shakeY;
+  const unit = Math.min(canvas.width, canvas.height) * 0.06;
+
+  ctx.save();
+  ctx.translate(cx, cy);
+
+  // Aplicar escala de pulso no estado happy
+  if (state === STATES.HAPPY) {
+    const ps = 1 + Math.sin(t * 0.008) * 0.08;
+    ctx.scale(ps, ps);
+  }
+
+  ctx.strokeStyle = '#fff';
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+
+  switch(state) {
+    case STATES.IDLE: drawIdle(unit); break;
+    case STATES.WAVE: drawWave(unit); break;
+    case STATES.SCARE: drawScare(unit); break;
+    case STATES.ANGRY: drawAngry(unit); break;
+    case STATES.DIZZY: drawDizzy(unit); break;
+    case STATES.HAPPY: drawHappy(unit); break;
+  }
+
+  ctx.restore();
+}
+
+function setLine(w) {
+  ctx.lineWidth = Math.max(1.5, w);
+}
+
+// ── IDLE :) suave piscando ──────────────────────────────────────────────
+function drawIdle(u) {
+  setLine(u * 0.18);
+  // Olhos
+  const eyeY = -u * 0.3;
+  const eyeX = u * 0.9;
+  const blinkH = blinkOpen ? u * 0.55 : u * 0.05;
+
+  // Olho esquerdo
+  drawEllipseEye(-eyeX, eyeY, u * 0.35, blinkH);
+  // Olho direito
+  drawEllipseEye(eyeX, eyeY, u * 0.35, blinkH);
+
+  // Sorriso
+  drawSmile(0, u * 0.6, u * 1.4, u * 0.6, 0.15, 0.85);
+}
+
+// ── WAVE :) com mão acenando ────────────────────────────────────────────
+function drawWave(u) {
+  drawIdle(u);
+  // Mão acenando do lado direito
+  const handX = u * 2.8;
+  const handBaseY = u * 0.8;
+  const wave = Math.sin(t * 0.012) * 0.45;
+
+  ctx.save();
+  // Ponto de rotação é a base do braço (ombro)
+  ctx.translate(handX, handBaseY);
+  ctx.rotate(wave);
+  setLine(u * 0.18);
+
+  // Braço (de baixo pra cima a partir do ombro)
+  ctx.beginPath();
+  ctx.moveTo(0, 0);
+  ctx.lineTo(0, -u * 1.6);
+  ctx.stroke();
+
+  // Mão = círculo branco preenchido no topo do braço
+  ctx.beginPath();
+  ctx.arc(0, -u * 1.6, u * 0.45, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+
+  ctx.restore();
+}
+
+// ── SCARE :O boca aberta tremendo ──────────────────────────────────────
+function drawScare(u) {
+  setLine(u * 0.18);
+  const eyeY = -u * 0.6;
+  const eyeX = u * 0.9;
+
+  // Olhos bem abertos
+  drawEllipseEye(-eyeX, eyeY, u * 0.5, u * 0.7);
+  drawEllipseEye(eyeX, eyeY, u * 0.5, u * 0.7);
+
+  // Sobrancelhas levantadas (susto)
+  ctx.beginPath();
+  ctx.moveTo(-eyeX - u * 0.5, eyeY - u * 0.85);
+  ctx.quadraticCurveTo(-eyeX, eyeY - u * 1.2, -eyeX + u * 0.5, eyeY - u * 0.85);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(eyeX - u * 0.5, eyeY - u * 0.85);
+  ctx.quadraticCurveTo(eyeX, eyeY - u * 1.2, eyeX + u * 0.5, eyeY - u * 0.85);
+  ctx.stroke();
+
+  // Boca aberta (O)
+  const openAmt = easeOut(Math.min((Date.now() - stateTimer) / 300, 1));
+  ctx.beginPath();
+  ctx.ellipse(0, u * 0.8, u * 0.5 * openAmt, u * 0.7 * openAmt, 0, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+// ── ANGRY >:( sobrancelhas franzidas ────────────────────────────────────
+function drawAngry(u) {
+  setLine(u * 0.2);
+  const eyeY = -u * 0.3;
+  const eyeX = u * 0.9;
+
+  // Olhos cerrados de raiva
+  drawEllipseEye(-eyeX, eyeY, u * 0.38, u * 0.28);
+  drawEllipseEye(eyeX, eyeY, u * 0.38, u * 0.28);
+
+  // Sobrancelhas franzidas (V)
+  ctx.beginPath();
+  ctx.moveTo(-eyeX - u * 0.55, eyeY - u * 1.0);
+  ctx.lineTo(-eyeX + u * 0.35, eyeY - u * 0.55);
+  ctx.stroke();
+
+  ctx.beginPath();
+  ctx.moveTo(eyeX + u * 0.55, eyeY - u * 1.0);
+  ctx.lineTo(eyeX - u * 0.35, eyeY - u * 0.55);
+  ctx.stroke();
+
+  // Boca reta / levemente caída
+  ctx.beginPath();
+  ctx.moveTo(-u * 1.0, u * 0.75);
+  ctx.quadraticCurveTo(0, u * 1.15, u * 1.0, u * 0.75);
+  ctx.stroke();
+}
+
+// ── DIZZY :/ olhos circulares girando ───────────────────────────────────
+function drawDizzy(u) {
+  setLine(u * 0.16);
+  const eyeY = -u * 0.35;
+  const eyeX = u * 0.9;
+
+  // Olhos com espiral (círculos concêntricos + pupila rodando)
+  dizzyAngle += 0.04;
+  drawSpinnyEye(-eyeX, eyeY, u * 0.5, dizzyAngle);
+  drawSpinnyEye(eyeX, eyeY, u * 0.5, -dizzyAngle + Math.PI);
+
+  // Boca torta :/
+  ctx.beginPath();
+  ctx.moveTo(-u * 0.9, u * 0.7);
+  ctx.lineTo(-u * 0.1, u * 0.55);
+  ctx.lineTo(u * 0.9, u * 0.85);
+  ctx.stroke();
+}
+
+// ── HAPPY :D grande sorriso pulsando ────────────────────────────────────
+function drawHappy(u) {
+  setLine(u * 0.18);
+  const eyeY = -u * 0.3;
+  const eyeX = u * 0.9;
+
+  // Olhos fechados em arco (feliz)
+  drawHappyEye(-eyeX, eyeY, u * 0.55);
+  drawHappyEye(eyeX, eyeY, u * 0.55);
+
+  // Bocão :D
+  ctx.beginPath();
+  ctx.arc(0, u * 0.5, u * 1.3, 0.1, Math.PI - 0.1);
+  ctx.stroke();
+
+  // Bochechas (círculos)
+  ctx.globalAlpha = 0.25;
+  ctx.beginPath();
+  ctx.arc(-u * 1.6, u * 0.5, u * 0.55, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(u * 1.6, u * 0.5, u * 0.55, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.globalAlpha = 1;
+
+  // Corações voando
+  particles.forEach(p => {
+    drawHeart(p.x, p.y, p.size, p.alpha);
+  });
+}
+
+// ── Helpers de formas ────────────────────────────────────────────────────
+function drawEllipseEye(x, y, rx, ry) {
+  ctx.beginPath();
+  ctx.ellipse(x, y, rx, Math.max(ry, 1), 0, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+function drawHappyEye(x, y, r) {
+  // Arco superior (olho fechado)
+  ctx.beginPath();
+  ctx.arc(x, y, r, Math.PI, 0);
+  ctx.stroke();
+}
+
+function drawSpinnyEye(x, y, r, angle) {
+  ctx.beginPath();
+  ctx.arc(x, y, r, 0, Math.PI * 2);
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.arc(x, y, r * 0.5, 0, Math.PI * 2);
+  ctx.stroke();
+  // Pupila rodando
+  const px = x + Math.cos(angle) * r * 0.5;
+  const py = y + Math.sin(angle) * r * 0.5;
+  ctx.beginPath();
+  ctx.arc(px, py, r * 0.15, 0, Math.PI * 2);
+  ctx.fillStyle = '#fff';
+  ctx.fill();
+}
+
+function drawSmile(x, y, w, h, t0, t1) {
+  ctx.beginPath();
+  ctx.moveTo(x - w / 2, y);
+  ctx.quadraticCurveTo(x, y + h, x + w / 2, y);
+  ctx.stroke();
+}
+
+// ─── LOOP PRINCIPAL ───────────────────────────────────────────────────────
+function loop() {
+  t++;
+  ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+  // Voltar ao idle
+  if (state !== STATES.IDLE && Date.now() - stateTimer > STATE_DURATION) {
+    state = STATES.IDLE;
+    particles = [];
+    shakeX = 0; shakeY = 0;
+  }
+
+  // Piscar no idle
+  if (state === STATES.IDLE) {
+    blinkT++;
+    if (blinkOpen && blinkT > nextBlink / 16) {
+      blinkOpen = false;
+      blinkT = 0;
+    } else if (!blinkOpen && blinkT > 4) {
+      blinkOpen = true;
+      blinkT = 0;
+      nextBlink = 80 + Math.random() * 200;
+    }
+  } else {
+    blinkOpen = true;
+  }
+
+  // Shake no dizzy
+  if (state === STATES.DIZZY) {
+    const d = 6;
+    shakeX = (Math.random() - 0.5) * d;
+    shakeY = (Math.random() - 0.5) * d;
+  } else if (state !== STATES.SCARE) {
+    shakeX = 0; shakeY = 0;
+  }
+
+  // Shake no scare (tremor leve)
+  if (state === STATES.SCARE) {
+    const prog = (Date.now() - stateTimer) / STATE_DURATION;
+    const intensity = Math.max(0, 1 - prog * 2) * 5;
+    shakeX = (Math.random() - 0.5) * intensity;
+    shakeY = (Math.random() - 0.5) * intensity;
+  }
+
+  // Partículas de coração
+  if (state === STATES.HAPPY) {
+    if (t % 30 === 0) spawnHearts();
+    particles = particles.filter(p => p.alpha > 0.02);
+    particles.forEach(p => {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.alpha -= 0.012;
+    });
+  }
+
+  drawCharacter();
+  requestAnimationFrame(loop);
+}
+
+// ─── GESTURE DETECTION ────────────────────────────────────────────────────
+let handsReady = false;
+let faceReady = false;
+let handResults = null;
+let faceResults = null;
+let handsInstance = null;
+let faceInstance = null;
+
+// Histórico de posições das mãos para detectar aceno
+let handHistory = [];
+const WAVE_HISTORY = 20;
+
+function detectGesture(landmarks) {
+  // landmarks: array de 21 pontos {x, y, z}
+  // Normalizado 0-1
+  const wrist = landmarks[0];
+  const thumb = landmarks[4];
+  const index = landmarks[8];
+  const middle = landmarks[12];
+  const ring = landmarks[16];
+  const pinky = landmarks[20];
+  const indexBase = landmarks[5];
+  const middleBase = landmarks[9];
+  const ringBase = landmarks[13];
+  const pinkyBase = landmarks[17];
+
+  // Dedos levantados?
+  const indexUp = index.y < indexBase.y - 0.04;
+  const middleUp = middle.y < middleBase.y - 0.04;
+  const ringUp = ring.y < ringBase.y - 0.04;
+  const pinkyUp = pinky.y < pinkyBase.y - 0.04;
+  const thumbUp = thumb.x < landmarks[3].x; // espelhado
+
+  // ── Dedo do meio sozinho ────────────────────────────────────────────
+  if (middleUp && !indexUp && !ringUp && !pinkyUp) {
+    return 'angry';
+  }
+
+  // ── Coração (dedos indicador e polegar formam coração) ──────────────
+  // Heurística: indicador e polegar pertos, outros fechados
+  const thumbIndexDist = Math.hypot(thumb.x - index.x, thumb.y - index.y);
+  if (thumbIndexDist < 0.08 && !middleUp && !ringUp && !pinkyUp) {
+    return 'happy';
+  }
+
+  // ── Mão aberta / aceno ───────────────────────────────────────────────
+  // Aceita 3 de 4 dedos levantados (mais tolerante)
+  const fingersUp = [indexUp, middleUp, ringUp, pinkyUp].filter(Boolean).length;
+  if (fingersUp >= 3) {
+    // Verificar movimento lateral no histórico (janela 1.5s, threshold menor)
+    const xs = handHistory.map(h => h.x);
+    if (xs.length >= 8) {
+      const maxX = Math.max(...xs);
+      const minX = Math.min(...xs);
+      const range = maxX - minX;
+      if (range > 0.09) return 'wave';
+    }
+  }
+
+  return null;
+}
+
+function onHandsResults(results) {
+  handResults = results;
+  if (!results.multiHandLandmarks || results.multiHandLandmarks.length === 0) {
+    handHistory = [];
+    return;
+  }
+
+  const lm = results.multiHandLandmarks[0];
+  const wrist = lm[0];
+  handHistory.push({ x: wrist.x, y: wrist.y, t: Date.now() });
+  // Manter só histórico recente (1.5s)
+  handHistory = handHistory.filter(h => Date.now() - h.t < 1500);
+
+  const gesture = detectGesture(lm);
+  if (gesture === 'angry') setState(STATES.ANGRY);
+  else if (gesture === 'happy') setState(STATES.HAPPY);
+  else if (gesture === 'wave') setState(STATES.WAVE);
+}
+
+function onFaceResults(results) {
+  const isPresent = results.detections && results.detections.length > 0;
+
+  // Ignorar primeiros 2s de câmera para não sustar de cara
+  if (cameraJustStarted) {
+    if (isPresent) faceWasAbsent = false;
+    return;
+  }
+
+  if (!faceWasAbsent && !isPresent) {
+    // Rosto sumiu — marca o momento
+    faceAbsentTimer = Date.now();
+    faceWasAbsent = true;
+  }
+
+  if (faceWasAbsent && isPresent) {
+    // Rosto reapareceu — verifica se ficou ausente por pelo menos 800ms
+    const ausente = Date.now() - faceAbsentTimer;
+    if (ausente >= 800) {
+      setState(STATES.SCARE);
+    }
+    faceWasAbsent = false;
+  }
+}
+
+// ─── SHAKE (DeviceMotion) ─────────────────────────────────────────────────
+let lastAccel = { x: 0, y: 0, z: 0 };
+let shakeCount = 0;
+
+window.addEventListener('devicemotion', (e) => {
+  const acc = e.accelerationIncludingGravity;
+  if (!acc) return;
+  const dx = Math.abs(acc.x - lastAccel.x);
+  const dy = Math.abs(acc.y - lastAccel.y);
+  const dz = Math.abs(acc.z - lastAccel.z);
+  const total = dx + dy + dz;
+
+  if (total > 25) {
+    shakeCount++;
+    if (shakeCount > 2) {
+      setState(STATES.DIZZY);
+      shakeCount = 0;
+    }
+  }
+  lastAccel = { x: acc.x, y: acc.y, z: acc.z };
+});
+
+// ─── INICIALIZAR CÂMERA E MODELOS ─────────────────────────────────────────
+async function startCamera() {
+  document.getElementById('permit').style.display = 'none';
+
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({
+      video: { facingMode: 'user', width: 640, height: 480 }
+    });
+    vid.srcObject = stream;
+    await new Promise(r => vid.onloadedmetadata = r);
+    vid.play();
+
+    initModels();
+    loop();
+  } catch(e) {
+    statusEl.textContent = 'câmera bloqueada';
+    loop(); // roda sem câmera
+  }
+}
+
+function initModels() {
+  // ── Hands ──────────────────────────────────────────────────────────────
+  handsInstance = new Hands({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${f}`
+  });
+  handsInstance.setOptions({
+    maxNumHands: 1,
+    modelComplexity: 0,
+    minDetectionConfidence: 0.65,
+    minTrackingConfidence: 0.5,
+  });
+  handsInstance.onResults(onHandsResults);
+
+  // ── Face Detection ─────────────────────────────────────────────────────
+  faceInstance = new FaceDetection({
+    locateFile: f => `https://cdn.jsdelivr.net/npm/@mediapipe/face_detection/${f}`
+  });
+  faceInstance.setOptions({
+    model: 'short',
+    minDetectionConfidence: 0.5,
+  });
+  faceInstance.onResults(onFaceResults);
+
+  // ── Câmera loop ────────────────────────────────────────────────────────
+  const cam = new Camera(vid, {
+    onFrame: async () => {
+      if (handsInstance) await handsInstance.send({ image: vid });
+      if (faceInstance) await faceInstance.send({ image: vid });
+    },
+    width: 640,
+    height: 480,
+  });
+  cam.start();
+
+  // Após 2.5s, libera detecção de susto (ignora warm-up da câmera)
+  setTimeout(() => { cameraJustStarted = false; }, 2500);
+
+  statusEl.textContent = 'pronto';
+  setTimeout(() => { statusEl.style.opacity = '0'; }, 2000);
+}
+</script>
+</body>
+</html>
